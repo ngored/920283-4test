@@ -25,10 +25,10 @@ index 0000000..79e7bc8
 +#endif
 diff --git a/xsystem4/src/cheat.c b/xsystem4/src/cheat.c
 new file mode 100644
-index 0000000..b669f5a
+index 0000000..b06ae32
 --- /dev/null
 +++ b/xsystem4/src/cheat.c
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,519 @@
 +/* Mod menu backend for xsystem4-android: browse, search, edit and lock game
 + * variables. GPL-2.0-or-later, same as xsystem4.
 + *
@@ -240,7 +240,7 @@ index 0000000..b669f5a
 +		struct page *c = child_page(page, i);
 +		if (c && p->n < MAX_DEPTH) {
 +			kind = 'D';
-+			snprintf(value, sizeof value, "%d isi", c->nr_vars);
++			snprintf(value, sizeof value, "%d items", c->nr_vars);
 +		}
 +	}
 +	path_string(p, ps, sizeof ps);
@@ -294,7 +294,7 @@ index 0000000..b669f5a
 +
 +static void emit_hits(void)
 +{
-+	emit("#%d hasil%s\n", nr_hits, nr_hits > MAX_SHOWN ? " (saring lagi)" : "");
++	emit("#%d results%s\n", nr_hits, nr_hits > MAX_SHOWN ? " (narrow it down)" : "");
 +	for (int i = 0; i < nr_hits && i < MAX_SHOWN; i++)
 +		emit_entry(&hits[i]);
 +}
@@ -350,32 +350,24 @@ index 0000000..b669f5a
 +	return NULL;
 +}
 +
-+// Add to a player stat through the game's own setter where it has one.
-+static void add_stat(int member, const char *setter, const char *amount)
++// Add to a player stat. The value is written directly: running game code from
++// the event loop would disturb the VM stack of the call in progress.
++static void add_stat(int member, const char *amount)
 +{
 +	int slot;
 +	struct page *p = get_player(&slot);
 +	union vm_value add;
 +	if (!p) {
-+		emit("!Mulai atau muat game dulu\n");
++		emit("!Start or load a game first\n");
 +		return;
 +	}
 +	if (!parse_value(amount, AIN_INT, &add) || add.i <= 0) {
-+		emit("!Isi angka lebih dari 0\n");
++		emit("!Enter a number above 0\n");
 +		return;
 +	}
 +	int64_t sum = (int64_t)p->values[member].i + add.i;
-+	int32_t next = sum > INT32_MAX ? INT32_MAX : (int32_t)sum;
-+	int fno = ain_get_function(ain, (char*)setter);
-+	if (fno >= 0 && ain->functions[fno].nr_args == 1) {
-+		int32_t sp = stack_ptr;
-+		stack_push(next);
-+		vm_call(fno, slot);
-+		stack_ptr = sp;  // discard any return value
-+	} else {
-+		p->values[member].i = next;
-+	}
-+	emit("#Berhasil ditambahkan\n");
++	p->values[member].i = sum > INT32_MAX ? INT32_MAX : (int32_t)sum;
++	emit("#Added\n");
 +}
 +
 +// Status line: =gold <tab> exp <tab> level <tab> one hit
@@ -427,25 +419,25 @@ index 0000000..b669f5a
 +	char *a = strtok_r(NULL, "\t", &save);
 +	char *b = strtok_r(NULL, "\t", &save);
 +	if (!op || !ain || heap_size == 0 || !heap[0].page) {
-+		emit("!Game belum siap\n");
++		emit("!Game not ready\n");
 +		return;
 +	}
 +	struct path p;
 +	if (!strcmp(op, "status")) {
 +		emit_status();
 +	} else if (a && !strcmp(op, "gold")) {
-+		add_stat(PLAYER_GOLD, "Player@setGold", a);
++		add_stat(PLAYER_GOLD, a);
 +	} else if (a && !strcmp(op, "exp")) {
-+		add_stat(PLAYER_EXP, "Player@setExp", a);
++		add_stat(PLAYER_EXP, a);
 +	} else if (a && !strcmp(op, "onehit")) {
 +		one_hit = a[0] == '1';
 +		emit(one_hit ? "#One hit ON\n" : "#One hit OFF\n");
 +	} else if (!strcmp(op, "locks")) {
-+		emit("#%d nilai dikunci\n", nr_locks);
++		emit("#%d locked values\n", nr_locks);
 +		for (int l = 0; l < nr_locks; l++)
 +			emit_entry(&locks[l].p);
 +	} else if (!a) {
-+		emit("!Perintah tidak lengkap\n");
++		emit("!Incomplete command\n");
 +	} else if (!strcmp(op, "name")) {
 +		search(a, NULL);
 +		emit_hits();
@@ -456,7 +448,7 @@ index 0000000..b669f5a
 +		refine(a);
 +		emit_hits();
 +	} else if (!parse_path(a, &p)) {
-+		emit("!Path salah\n");
++		emit("!Bad path\n");
 +	} else if (!strcmp(op, "list")) {
 +		struct page *page = heap[0].page;
 +		if (p.n) {
@@ -466,10 +458,10 @@ index 0000000..b669f5a
 +				? child_page(parent, i) : NULL;
 +		}
 +		if (!page || p.n >= MAX_DEPTH) {
-+			emit("!Data sudah tidak ada\n");
++			emit("!Data no longer exists\n");
 +			return;
 +		}
-+		emit("#%d variabel\n", page->nr_vars);
++		emit("#%d variables\n", page->nr_vars);
 +		for (int i = 0; i < page->nr_vars; i++) {
 +			struct path c = p;
 +			c.idx[c.n++] = i;
@@ -479,16 +471,16 @@ index 0000000..b669f5a
 +		int l = find_lock(&p);
 +		if (l >= 0)
 +			locks[l] = locks[--nr_locks];
-+		emit("#Kunci dilepas\n");
++		emit("#Unlocked\n");
 +	} else if (b && (!strcmp(op, "set") || !strcmp(op, "lock"))) {
 +		if (strlen(b) >= sizeof locks[0].value || !write_path(&p, b)) {
-+			emit("!Gagal mengubah nilai\n");
++			emit("!Could not change the value\n");
 +			return;
 +		}
 +		int l = find_lock(&p);
 +		if (op[0] == 'l' && l < 0) {
 +			if (nr_locks == MAX_LOCKS) {
-+				emit("!Daftar kunci penuh\n");
++				emit("!Lock list is full\n");
 +				return;
 +			}
 +			l = nr_locks++;
@@ -499,9 +491,9 @@ index 0000000..b669f5a
 +		}
 +		if (l >= 0)
 +			strcpy(locks[l].value, b);
-+		emit("#Tersimpan\n");
++		emit("#Saved\n");
 +	} else {
-+		emit("!Perintah tidak dikenal\n");
++		emit("!Unknown command\n");
 +	}
 +}
 +
@@ -511,11 +503,6 @@ index 0000000..b669f5a
 +
 +void cheat_poll(void)
 +{
-+	// a game setter run by add_stat may poll for events again
-+	static bool busy;
-+	if (busy)
-+		return;
-+	busy = true;
 +	if (ain && heap_size && heap[0].page) {
 +		for (int l = 0; l < nr_locks; l++)
 +			write_path(&locks[l].p, locks[l].value);
@@ -528,7 +515,6 @@ index 0000000..b669f5a
 +		SDL_SemPost(done);
 +	}
 +	SDL_AtomicUnlock(&slot_lock);
-+	busy = false;
 +}
 +
 +// Called from one background thread at a time (CheatMenu's executor).
@@ -554,7 +540,7 @@ index 0000000..b669f5a
 +	} else {
 +		ok = true;
 +	}
-+	const char *reply = ok ? out : "!Game tidak merespons\n";
++	const char *reply = ok ? out : "!Game is not responding\n";
 +	jsize len = strlen(reply);
 +	jbyteArray result = (*env)->NewByteArray(env, len);
 +	if (result)
@@ -628,15 +614,17 @@ index 50f45d5..01fbee9 100644
              proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
 diff --git a/project/app/src/main/java/io/github/kichikuou/xsystem4/CheatMenu.java b/project/app/src/main/java/io/github/kichikuou/xsystem4/CheatMenu.java
 new file mode 100644
-index 0000000..772f742
+index 0000000..9e3c49a
 --- /dev/null
 +++ b/project/app/src/main/java/io/github/kichikuou/xsystem4/CheatMenu.java
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,309 @@
 +package io.github.kichikuou.xsystem4;
 +
 +import android.app.Activity;
 +import android.app.AlertDialog;
++import android.content.Context;
 +import android.text.InputType;
++import android.view.ContextThemeWrapper;
 +import android.view.Gravity;
 +import android.view.View;
 +import android.view.ViewGroup;
@@ -669,11 +657,12 @@ index 0000000..772f742
 +        @Override
 +        public String toString() {
 +            String mark = kind == 'D' ? "▶ " : locked ? "🔒 " : "";
-+            return mark + label + (kind == 'X' ? "  (tidak bisa diubah)" : "  =  " + value);
++            return mark + label + (kind == 'X' ? "  (read only)" : "  =  " + value);
 +        }
 +    }
 +
 +    private final Activity activity;
++    private final Context ui;
 +    private final ExecutorService worker = Executors.newSingleThreadExecutor();
 +    private final ArrayList<Entry> entries = new ArrayList<>();
 +    private ArrayAdapter<Entry> adapter;
@@ -683,6 +672,7 @@ index 0000000..772f742
 +
 +    public CheatMenu(Activity activity) {
 +        this.activity = activity;
++        ui = new ContextThemeWrapper(activity, android.R.style.Theme_DeviceDefault_Dialog);
 +    }
 +
 +    public void attach() {
@@ -709,38 +699,41 @@ index 0000000..772f742
 +    }
 +
 +    private void showQuick() {
-+        LinearLayout root = new LinearLayout(activity);
++        LinearLayout root = new LinearLayout(ui);
 +        root.setOrientation(LinearLayout.VERTICAL);
 +        root.setPadding(32, 16, 32, 16);
 +
-+        final TextView info = new TextView(activity);
++        final TextView info = new TextView(ui);
 +        root.addView(info);
 +
-+        final Switch hit = new Switch(activity);
-+        hit.setText("One hit kill");
++        final Switch hit = new Switch(ui);
++        hit.setText(oneHit ? "One Hit Kill: ON" : "One Hit Kill: OFF");
++        hit.setTextSize(18);
++        hit.setPadding(0, 24, 0, 24);
 +        hit.setChecked(oneHit);
 +        hit.setOnCheckedChangeListener((view, checked) -> {
 +            oneHit = checked;
++            hit.setText(checked ? "One Hit Kill: ON" : "One Hit Kill: OFF");
 +            quick("onehit\t" + (checked ? "1" : "0"), info);
 +        });
 +        root.addView(hit);
 +
-+        addRow(root, "gold", "Tambah duit", info);
-+        addRow(root, "exp", "Tambah EXP", info);
++        addRow(root, "gold", "Add Gold", info);
++        addRow(root, "exp", "Add EXP", info);
 +
-+        ScrollView scroll = new ScrollView(activity);
++        ScrollView scroll = new ScrollView(ui);
 +        scroll.addView(root);
-+        new AlertDialog.Builder(activity)
++        new AlertDialog.Builder(ui)
 +                .setTitle("Mod Menu")
 +                .setView(scroll)
-+                .setPositiveButton("Tutup", null)
-+                .setNeutralButton("Lanjutan", (dialog, which) -> show())
++                .setPositiveButton("Close", null)
++                .setNeutralButton("Advanced", (dialog, which) -> show())
 +                .show();
 +        quick("status", info);
 +    }
 +
 +    private void addRow(LinearLayout root, final String op, String text, final TextView info) {
-+        LinearLayout row = new LinearLayout(activity);
++        LinearLayout row = new LinearLayout(ui);
 +        final EditText amount = input(false);
 +        amount.setInputType(InputType.TYPE_CLASS_NUMBER);
 +        amount.setText("1000");
@@ -765,7 +758,7 @@ index 0000000..772f742
 +                }
 +                String[] f = status.trim().split("\t");
 +                if (status.startsWith("=") && f.length == 4) {
-+                    info.setText("Duit: " + f[0].substring(1) + "    EXP: " + f[1] + "    Level: " + f[2]);
++                    info.setText("Gold: " + f[0].substring(1) + "    EXP: " + f[1] + "    Level: " + f[2]);
 +                } else if (status.length() > 1) {
 +                    info.setText(status.substring(1).trim());
 +                }
@@ -775,36 +768,36 @@ index 0000000..772f742
 +
 +    private static String call(String command) {
 +        byte[] bytes = nativeRequest(command);
-+        return bytes == null ? "!Memori penuh" : new String(bytes, Charset.forName("UTF-8"));
++        return bytes == null ? "!Out of memory" : new String(bytes, Charset.forName("UTF-8"));
 +    }
 +
 +    private void show() {
-+        LinearLayout root = new LinearLayout(activity);
++        LinearLayout root = new LinearLayout(ui);
 +        root.setOrientation(LinearLayout.VERTICAL);
-+        LinearLayout row = new LinearLayout(activity);
-+        toolButton(row, "Semua", new View.OnClickListener() {
++        LinearLayout row = new LinearLayout(ui);
++        toolButton(row, "All", new View.OnClickListener() {
 +            public void onClick(View v) { query("list\t-"); }
 +        });
-+        toolButton(row, "Cari nama", new View.OnClickListener() {
-+            public void onClick(View v) { ask("Nama variabel", "name", false); }
++        toolButton(row, "Find name", new View.OnClickListener() {
++            public void onClick(View v) { ask("Variable name", "name", false); }
 +        });
-+        toolButton(row, "Cari angka", new View.OnClickListener() {
-+            public void onClick(View v) { ask("Angka saat ini", "value", true); }
++        toolButton(row, "Find number", new View.OnClickListener() {
++            public void onClick(View v) { ask("Current number", "value", true); }
 +        });
-+        toolButton(row, "Saring", new View.OnClickListener() {
-+            public void onClick(View v) { ask("Angka yang baru", "refine", true); }
++        toolButton(row, "Filter", new View.OnClickListener() {
++            public void onClick(View v) { ask("New number", "refine", true); }
 +        });
-+        toolButton(row, "Kunci", new View.OnClickListener() {
++        toolButton(row, "Locks", new View.OnClickListener() {
 +            public void onClick(View v) { query("locks"); }
 +        });
 +        root.addView(row);
 +
-+        status = new TextView(activity);
++        status = new TextView(ui);
 +        status.setPadding(24, 8, 24, 8);
 +        root.addView(status);
 +
-+        ListView list = new ListView(activity);
-+        adapter = new ArrayAdapter<>(activity, android.R.layout.simple_list_item_1, entries);
++        ListView list = new ListView(ui);
++        adapter = new ArrayAdapter<>(ui, android.R.layout.simple_list_item_1, entries);
 +        list.setAdapter(adapter);
 +        list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
 +            public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
@@ -815,16 +808,16 @@ index 0000000..772f742
 +        });
 +        root.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 +
-+        new AlertDialog.Builder(activity)
-+                .setTitle("Variabel")
++        new AlertDialog.Builder(ui)
++                .setTitle("Variables")
 +                .setView(root)
-+                .setNegativeButton("Tutup", null)
++                .setNegativeButton("Close", null)
 +                .show();
 +        query(lastQuery);
 +    }
 +
 +    private EditText input(boolean number) {
-+        EditText e = new EditText(activity);
++        EditText e = new EditText(ui);
 +        e.setSingleLine(true);
 +        e.setInputType(number
 +                ? InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED
@@ -835,29 +828,29 @@ index 0000000..772f742
 +
 +    private void ask(String title, final String op, boolean number) {
 +        final EditText field = input(number);
-+        new AlertDialog.Builder(activity)
++        new AlertDialog.Builder(ui)
 +                .setTitle(title)
 +                .setView(field)
 +                .setPositiveButton("OK", (dialog, which) -> {
 +                    String text = field.getText().toString().trim();
 +                    if (!text.isEmpty()) query(op + "\t" + text);
 +                })
-+                .setNegativeButton("Batal", null)
++                .setNegativeButton("Cancel", null)
 +                .show();
 +    }
 +
 +    private void edit(final Entry entry) {
 +        final EditText field = input(true);
 +        field.setText(entry.value);
-+        AlertDialog.Builder b = new AlertDialog.Builder(activity)
++        AlertDialog.Builder b = new AlertDialog.Builder(ui)
 +                .setTitle(entry.label)
 +                .setView(field)
-+                .setPositiveButton("Ubah", (d, w) -> change("set", entry, field))
-+                .setNeutralButton("Ubah + kunci", (d, w) -> change("lock", entry, field));
++                .setPositiveButton("Set", (d, w) -> change("set", entry, field))
++                .setNeutralButton("Set + lock", (d, w) -> change("lock", entry, field));
 +        if (entry.locked) {
-+            b.setNegativeButton("Lepas kunci", (d, w) -> send("unlock\t" + entry.path, true));
++            b.setNegativeButton("Unlock", (d, w) -> send("unlock\t" + entry.path, true));
 +        } else {
-+            b.setNegativeButton("Batal", null);
++            b.setNegativeButton("Cancel", null);
 +        }
 +        b.show();
 +    }
@@ -876,7 +869,7 @@ index 0000000..772f742
 +    private void send(final String command, final boolean isChange) {
 +        worker.execute(() -> {
 +            byte[] bytes = nativeRequest(command);
-+            final String reply = bytes == null ? "!Memori penuh"
++            final String reply = bytes == null ? "!Out of memory"
 +                    : new String(bytes, Charset.forName("UTF-8"));
 +            activity.runOnUiThread(() -> apply(reply, isChange));
 +        });
