@@ -1,0 +1,948 @@
+diff --git a/xsystem4/CMakeLists.txt b/xsystem4/CMakeLists.txt
+index b70a105..c7dd7b6 100644
+--- a/xsystem4/CMakeLists.txt
++++ b/xsystem4/CMakeLists.txt
+@@ -49,6 +49,7 @@ target_sources(xsystem4 PRIVATE
+   src/asset_manager.c
+   src/base64.c
+   src/cJSON.c
++  $<$<BOOL:${ANDROID}>:src/cheat.c>
+   src/draw.c
+   src/effect.c
+   src/ffi.c
+diff --git a/xsystem4/include/cheat.h b/xsystem4/include/cheat.h
+new file mode 100644
+index 0000000..79e7bc8
+--- /dev/null
++++ b/xsystem4/include/cheat.h
+@@ -0,0 +1,7 @@
++#ifndef SYSTEM4_CHEAT_H
++#define SYSTEM4_CHEAT_H
++// Run pending mod menu requests and re-apply locked values (VM thread only).
++void cheat_poll(void);
++// Hook for one hit kill, called after a method call frame is set up.
++void cheat_before_method(void);
++#endif
+diff --git a/xsystem4/src/cheat.c b/xsystem4/src/cheat.c
+new file mode 100644
+index 0000000..b669f5a
+--- /dev/null
++++ b/xsystem4/src/cheat.c
+@@ -0,0 +1,533 @@
++/* Mod menu backend for xsystem4-android: browse, search, edit and lock game
++ * variables. GPL-2.0-or-later, same as xsystem4.
++ *
++ * The UI thread posts one request; the VM thread executes it from
++ * cheat_poll(), so the heap is only ever touched by the VM thread. */
++#define _GNU_SOURCE
++#include <jni.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <SDL.h>
++
++#include "system4.h"
++#include "system4/ain.h"
++#include "system4/utfsjis.h"
++#define VM_PRIVATE
++#include "vm.h"
++#include "vm/heap.h"
++#include "vm/page.h"
++#include "cheat.h"
++
++#define MAX_DEPTH 6
++#define MAX_HITS 5000
++#define MAX_SHOWN 200
++#define MAX_LOCKS 64
++#define OUT_SIZE (128 * 1024)
++
++struct path { int n; int idx[MAX_DEPTH]; };
++
++static struct path hits[MAX_HITS];
++static int nr_hits;
++static struct { struct path p; char value[32]; } locks[MAX_LOCKS];
++static int nr_locks;
++
++static char out[OUT_SIZE];
++static size_t out_len;
++
++static void emit(const char *fmt, ...)
++{
++	if (out_len >= OUT_SIZE - 1)
++		return;
++	va_list ap;
++	va_start(ap, fmt);
++	int n = vsnprintf(out + out_len, OUT_SIZE - out_len, fmt, ap);
++	va_end(ap);
++	// drop a line that does not fit instead of truncating it
++	if (n < 0 || (size_t)n >= OUT_SIZE - out_len)
++		out[out_len] = '\0';
++	else
++		out_len += n;
++}
++
++static bool is_container(enum ain_data_type t)
++{
++	switch (t) {
++	case AIN_STRUCT:
++	case AIN_ARRAY_TYPE:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool is_scalar(enum ain_data_type t)
++{
++	return t == AIN_INT || t == AIN_BOOL || t == AIN_FLOAT || t == AIN_LONG_INT;
++}
++
++static struct page *child_page(struct page *page, int i)
++{
++	int slot = page->values[i].i;
++	if (slot <= 0 || !page_index_valid(slot))
++		return NULL;
++	struct page *c = heap[slot].page;
++	if (!c || (c->type != STRUCT_PAGE && c->type != ARRAY_PAGE))
++		return NULL;
++	return c;
++}
++
++static const char *member_name(struct page *page, int i)
++{
++	if (page->type == GLOBAL_PAGE)
++		return ain->globals[i].name;
++	if (page->type == STRUCT_PAGE)
++		return ain->structures[page->index].members[i].name;
++	return NULL;
++}
++
++// Resolve a path to (page, index), writing a UTF-8 label if requested.
++static struct page *resolve(const struct path *p, int *varno, char *label, size_t size)
++{
++	struct page *page = heap[0].page;
++	size_t len = 0;
++	if (label)
++		label[0] = '\0';
++	for (int d = 0; d < p->n; d++) {
++		int i = p->idx[d];
++		if (!page || i < 0 || i >= page->nr_vars)
++			return NULL;
++		if (label && len < size) {
++			const char *name = member_name(page, i);
++			if (name) {
++				char *u = sjis2utf(name, strlen(name));
++				len += snprintf(label + len, size - len, "%s%s", d ? "." : "", u);
++				free(u);
++			} else {
++				len += snprintf(label + len, size - len, "[%d]", i);
++			}
++		}
++		if (d == p->n - 1) {
++			*varno = i;
++			return page;
++		}
++		if (!is_container(variable_type(page, i, NULL, NULL)))
++			return NULL;
++		page = child_page(page, i);
++	}
++	return NULL;
++}
++
++static void format_value(struct page *page, int i, enum ain_data_type t, char *buf, size_t size)
++{
++	if (t == AIN_FLOAT)
++		snprintf(buf, size, "%g", page->values[i].f);
++	else
++		snprintf(buf, size, "%d", page->values[i].i);
++}
++
++static bool parse_value(const char *s, enum ain_data_type t, union vm_value *v)
++{
++	char *end;
++	if (t == AIN_FLOAT) {
++		v->f = strtof(s, &end);
++	} else {
++		long long n = strtoll(s, &end, 10);
++		if (n > INT32_MAX) n = INT32_MAX;
++		if (n < INT32_MIN) n = INT32_MIN;
++		v->i = t == AIN_BOOL ? !!n : (int32_t)n;
++	}
++	return end != s && *end == '\0';
++}
++
++static bool write_path(const struct path *p, const char *value)
++{
++	int i;
++	struct page *page = resolve(p, &i, NULL, 0);
++	if (!page)
++		return false;
++	enum ain_data_type t = variable_type(page, i, NULL, NULL);
++	union vm_value v;
++	if (!is_scalar(t) || !parse_value(value, t, &v))
++		return false;
++	page->values[i] = v;
++	return true;
++}
++
++static void path_string(const struct path *p, char *buf, size_t size)
++{
++	size_t len = 0;
++	buf[0] = '\0';
++	for (int d = 0; d < p->n && len < size; d++)
++		len += snprintf(buf + len, size - len, "%s%d", d ? "." : "", p->idx[d]);
++}
++
++static bool parse_path(const char *s, struct path *p)
++{
++	p->n = 0;
++	if (!strcmp(s, "-"))
++		return true;
++	while (p->n < MAX_DEPTH) {
++		char *end;
++		p->idx[p->n] = strtol(s, &end, 10);
++		if (end == s)
++			return false;
++		p->n++;
++		if (!*end)
++			return true;
++		if (*end != '.')
++			return false;
++		s = end + 1;
++	}
++	return false;
++}
++
++static int find_lock(const struct path *p)
++{
++	for (int l = 0; l < nr_locks; l++) {
++		if (locks[l].p.n == p->n && !memcmp(locks[l].p.idx, p->idx, p->n * sizeof(int)))
++			return l;
++	}
++	return -1;
++}
++
++// Line format: path <tab> D(irectory)|V(alue)|X(read only) <tab> value <tab> locked <tab> label
++static void emit_entry(const struct path *p)
++{
++	int i;
++	char label[512], ps[96], value[32] = "";
++	struct page *page = resolve(p, &i, label, sizeof label);
++	if (!page)
++		return;
++	enum ain_data_type t = variable_type(page, i, NULL, NULL);
++	char kind = 'X';
++	if (is_scalar(t)) {
++		kind = 'V';
++		format_value(page, i, t, value, sizeof value);
++	} else if (is_container(t)) {
++		struct page *c = child_page(page, i);
++		if (c && p->n < MAX_DEPTH) {
++			kind = 'D';
++			snprintf(value, sizeof value, "%d isi", c->nr_vars);
++		}
++	}
++	path_string(p, ps, sizeof ps);
++	emit("%s\t%c\t%s\t%d\t%s\n", ps, kind, value, find_lock(p) >= 0, label);
++}
++
++static void walk(struct page *page, struct path *p, uint8_t *seen,
++		const char *name, const char *value)
++{
++	for (int i = 0; i < page->nr_vars && nr_hits < MAX_HITS; i++) {
++		enum ain_data_type t = variable_type(page, i, NULL, NULL);
++		p->idx[p->n++] = i;
++		if (name) {
++			// match on the member name only, not on array indices
++			const char *m = member_name(page, i);
++			if (m && (is_scalar(t) || is_container(t))) {
++				char *u = sjis2utf(m, strlen(m));
++				if (strcasestr(u, name))
++					hits[nr_hits++] = *p;
++				free(u);
++			}
++		} else if (is_scalar(t)) {
++			union vm_value v;
++			if (parse_value(value, t, &v) && v.i == page->values[i].i
++					&& t != AIN_BOOL)
++				hits[nr_hits++] = *p;
++		}
++		if (is_container(t) && p->n < MAX_DEPTH) {
++			struct page *c = child_page(page, i);
++			int slot = page->values[i].i;
++			if (c && !seen[slot]) {
++				seen[slot] = 1;
++				walk(c, p, seen, name, value);
++			}
++		}
++		p->n--;
++	}
++}
++
++static void search(const char *name, const char *value)
++{
++	uint8_t *seen = calloc(heap_size, 1);
++	if (!seen)
++		return;
++	struct path p = {0};
++	nr_hits = 0;
++	seen[0] = 1;
++	walk(heap[0].page, &p, seen, name, value);
++	free(seen);
++}
++
++static void emit_hits(void)
++{
++	emit("#%d hasil%s\n", nr_hits, nr_hits > MAX_SHOWN ? " (saring lagi)" : "");
++	for (int i = 0; i < nr_hits && i < MAX_SHOWN; i++)
++		emit_entry(&hits[i]);
++}
++
++// Keep only the previous hits that now hold `value`.
++static void refine(const char *value)
++{
++	int kept = 0;
++	for (int h = 0; h < nr_hits; h++) {
++		int i;
++		struct page *page = resolve(&hits[h], &i, NULL, 0);
++		if (!page)
++			continue;
++		enum ain_data_type t = variable_type(page, i, NULL, NULL);
++		union vm_value v;
++		if (is_scalar(t) && parse_value(value, t, &v) && v.i == page->values[i].i)
++			hits[kept++] = hits[h];
++	}
++	nr_hits = kept;
++}
++
++/* Quick cheats for Rance 01. Struct, function and member layout as used by the
++ * GPL project TomorrowX6/AliceHub (xsystem4/src/modifier.c). */
++enum { PLAYER_LEVEL = 0, PLAYER_EXP = 2, PLAYER_GOLD = 10, PLAYER_MEMBERS = 17 };
++enum { BATTLE_MONSTER = 2, BATTLE_DAMAGE = 9, MONSTER_HP = 3 };
++
++static bool one_hit;
++
++static struct page *struct_at(int slot, const char *name, int min_vars)
++{
++	if (slot <= 0 || !page_index_valid(slot))
++		return NULL;
++	struct page *p = heap[slot].page;
++	if (!p || p->type != STRUCT_PAGE || p->nr_vars < min_vars
++			|| strcmp(ain->structures[p->index].name, name))
++		return NULL;
++	return p;
++}
++
++// The player, only while a game is being played.
++static struct page *get_player(int *slot)
++{
++	int run = ain_get_function(ain, "GameFlowManager@run");
++	int global = ain_get_global(ain, "g_player");
++	if (run < 0 || global < 0)
++		return NULL;
++	for (int i = 0; i < call_stack_ptr; i++) {
++		if (call_stack[i].fno == run) {
++			*slot = heap[0].page->values[global].i;
++			return struct_at(*slot, "Player", PLAYER_MEMBERS);
++		}
++	}
++	return NULL;
++}
++
++// Add to a player stat through the game's own setter where it has one.
++static void add_stat(int member, const char *setter, const char *amount)
++{
++	int slot;
++	struct page *p = get_player(&slot);
++	union vm_value add;
++	if (!p) {
++		emit("!Mulai atau muat game dulu\n");
++		return;
++	}
++	if (!parse_value(amount, AIN_INT, &add) || add.i <= 0) {
++		emit("!Isi angka lebih dari 0\n");
++		return;
++	}
++	int64_t sum = (int64_t)p->values[member].i + add.i;
++	int32_t next = sum > INT32_MAX ? INT32_MAX : (int32_t)sum;
++	int fno = ain_get_function(ain, (char*)setter);
++	if (fno >= 0 && ain->functions[fno].nr_args == 1) {
++		int32_t sp = stack_ptr;
++		stack_push(next);
++		vm_call(fno, slot);
++		stack_ptr = sp;  // discard any return value
++	} else {
++		p->values[member].i = next;
++	}
++	emit("#Berhasil ditambahkan\n");
++}
++
++// Status line: =gold <tab> exp <tab> level <tab> one hit
++static void emit_status(void)
++{
++	int slot;
++	struct page *p = get_player(&slot);
++	if (p)
++		emit("=%d\t%d\t%d\t%d\n", p->values[PLAYER_GOLD].i, p->values[PLAYER_EXP].i,
++				p->values[PLAYER_LEVEL].i, one_hit);
++	else
++		emit("=-\t-\t-\t%d\n", one_hit);
++}
++
++// Called on entry to every method. When the battle is about to subtract HP,
++// raise the damage dealt to the monster above what it has left.
++void cheat_before_method(void)
++{
++	if (!one_hit || call_stack_ptr <= 0)
++		return;
++	struct function_call *f = &call_stack[call_stack_ptr - 1];
++	if (strcmp(ain->functions[f->fno].name, "SceneBattle@decHp"))
++		return;
++	struct page *battle = struct_at(f->struct_page, "SceneBattle", BATTLE_DAMAGE + 1);
++	if (!battle)
++		return;
++	int list = battle->values[BATTLE_DAMAGE].i;
++	if (list <= 0 || !page_index_valid(list) || !heap[list].page || heap[list].page->nr_vars < 1)
++		return;
++	struct page *damage = struct_at(heap[list].page->values[0].i, "DamageInfomation", 1);
++	struct page *monster = struct_at(battle->values[BATTLE_MONSTER].i, "Monster", MONSTER_HP + 1);
++	if (!damage || !monster || monster->values[MONSTER_HP].i <= 0)
++		return;
++	int32_t kill = monster->values[MONSTER_HP].i + 9999;
++	if (damage->values[0].i < kill)
++		damage->values[0].i = kill;
++}
++
++// Commands (fields separated by tabs):
++//   status, gold <n>, exp <n>, onehit <0|1>,
++//   list <path|->, name <text>, value <n>, refine <n>, locks,
++//   set <path> <n>, lock <path> <n>, unlock <path>
++static void execute(char *cmd)
++{
++	out_len = 0;
++	out[0] = '\0';
++	char *save = NULL;
++	char *op = strtok_r(cmd, "\t", &save);
++	char *a = strtok_r(NULL, "\t", &save);
++	char *b = strtok_r(NULL, "\t", &save);
++	if (!op || !ain || heap_size == 0 || !heap[0].page) {
++		emit("!Game belum siap\n");
++		return;
++	}
++	struct path p;
++	if (!strcmp(op, "status")) {
++		emit_status();
++	} else if (a && !strcmp(op, "gold")) {
++		add_stat(PLAYER_GOLD, "Player@setGold", a);
++	} else if (a && !strcmp(op, "exp")) {
++		add_stat(PLAYER_EXP, "Player@setExp", a);
++	} else if (a && !strcmp(op, "onehit")) {
++		one_hit = a[0] == '1';
++		emit(one_hit ? "#One hit ON\n" : "#One hit OFF\n");
++	} else if (!strcmp(op, "locks")) {
++		emit("#%d nilai dikunci\n", nr_locks);
++		for (int l = 0; l < nr_locks; l++)
++			emit_entry(&locks[l].p);
++	} else if (!a) {
++		emit("!Perintah tidak lengkap\n");
++	} else if (!strcmp(op, "name")) {
++		search(a, NULL);
++		emit_hits();
++	} else if (!strcmp(op, "value")) {
++		search(NULL, a);
++		emit_hits();
++	} else if (!strcmp(op, "refine")) {
++		refine(a);
++		emit_hits();
++	} else if (!parse_path(a, &p)) {
++		emit("!Path salah\n");
++	} else if (!strcmp(op, "list")) {
++		struct page *page = heap[0].page;
++		if (p.n) {
++			int i;
++			struct page *parent = resolve(&p, &i, NULL, 0);
++			page = parent && is_container(variable_type(parent, i, NULL, NULL))
++				? child_page(parent, i) : NULL;
++		}
++		if (!page || p.n >= MAX_DEPTH) {
++			emit("!Data sudah tidak ada\n");
++			return;
++		}
++		emit("#%d variabel\n", page->nr_vars);
++		for (int i = 0; i < page->nr_vars; i++) {
++			struct path c = p;
++			c.idx[c.n++] = i;
++			emit_entry(&c);
++		}
++	} else if (!strcmp(op, "unlock")) {
++		int l = find_lock(&p);
++		if (l >= 0)
++			locks[l] = locks[--nr_locks];
++		emit("#Kunci dilepas\n");
++	} else if (b && (!strcmp(op, "set") || !strcmp(op, "lock"))) {
++		if (strlen(b) >= sizeof locks[0].value || !write_path(&p, b)) {
++			emit("!Gagal mengubah nilai\n");
++			return;
++		}
++		int l = find_lock(&p);
++		if (op[0] == 'l' && l < 0) {
++			if (nr_locks == MAX_LOCKS) {
++				emit("!Daftar kunci penuh\n");
++				return;
++			}
++			l = nr_locks++;
++			locks[l].p = p;
++		} else if (op[0] == 's' && l >= 0) {
++			locks[l] = locks[--nr_locks];
++			l = -1;
++		}
++		if (l >= 0)
++			strcpy(locks[l].value, b);
++		emit("#Tersimpan\n");
++	} else {
++		emit("!Perintah tidak dikenal\n");
++	}
++}
++
++static SDL_SpinLock slot_lock;
++static char *pending;
++static SDL_sem *done;
++
++void cheat_poll(void)
++{
++	// a game setter run by add_stat may poll for events again
++	static bool busy;
++	if (busy)
++		return;
++	busy = true;
++	if (ain && heap_size && heap[0].page) {
++		for (int l = 0; l < nr_locks; l++)
++			write_path(&locks[l].p, locks[l].value);
++	}
++	SDL_AtomicLock(&slot_lock);
++	if (pending) {
++		execute(pending);
++		free(pending);
++		pending = NULL;
++		SDL_SemPost(done);
++	}
++	SDL_AtomicUnlock(&slot_lock);
++	busy = false;
++}
++
++// Called from one background thread at a time (CheatMenu's executor).
++JNIEXPORT jbyteArray JNICALL
++Java_io_github_kichikuou_xsystem4_CheatMenu_nativeRequest(JNIEnv *env, jclass cls, jstring jcmd)
++{
++	const char *cmd = (*env)->GetStringUTFChars(env, jcmd, NULL);
++	SDL_AtomicLock(&slot_lock);
++	if (!done)
++		done = SDL_CreateSemaphore(0);
++	while (SDL_SemTryWait(done) == 0)
++		;
++	free(pending);
++	pending = strdup(cmd);
++	SDL_AtomicUnlock(&slot_lock);
++	(*env)->ReleaseStringUTFChars(env, jcmd, cmd);
++
++	bool ok = SDL_SemWaitTimeout(done, 5000) == 0;
++	SDL_AtomicLock(&slot_lock);
++	if (!ok && pending) {
++		free(pending);
++		pending = NULL;
++	} else {
++		ok = true;
++	}
++	const char *reply = ok ? out : "!Game tidak merespons\n";
++	jsize len = strlen(reply);
++	jbyteArray result = (*env)->NewByteArray(env, len);
++	if (result)
++		(*env)->SetByteArrayRegion(env, result, 0, len, (const jbyte*)reply);
++	SDL_AtomicUnlock(&slot_lock);
++	return result;
++}
+diff --git a/xsystem4/src/input.c b/xsystem4/src/input.c
+index 86bcf73..4d4f331 100644
+--- a/xsystem4/src/input.c
++++ b/xsystem4/src/input.c
+@@ -25,6 +25,9 @@
+ #include "scene.h"
+ #include "vm.h"
+ #include "xsystem4.h"
++#ifdef __ANDROID__
++#include "cheat.h"
++#endif
+ #include "debugger.h"
+ 
+ #ifndef M_PI
+@@ -635,6 +638,9 @@ void handle_window_events(void)
+ void handle_events(void)
+ {
+ 	fire_deferred_events();
++#ifdef __ANDROID__
++	cheat_poll();
++#endif
+ 
+ 	SDL_Event e;
+ 	while (SDL_PollEvent(&e)) {
+diff --git a/xsystem4/src/vm.c b/xsystem4/src/vm.c
+index b324c42..a8deed3 100644
+--- a/xsystem4/src/vm.c
++++ b/xsystem4/src/vm.c
+@@ -38,6 +38,9 @@
+ #include "vm.h"
+ #include "vm/heap.h"
+ #include "vm/page.h"
++#ifdef __ANDROID__
++#include "cheat.h"
++#endif
+ #include "xsystem4.h"
+ 
+ static inline int32_t lint_clamp(int64_t n)
+@@ -421,6 +424,9 @@ static void method_call(int fno, int return_address)
+ 	int struct_page = stack_pop().i;
+ 	set_struct_page(struct_page);
+ 	heap[call_stack[call_stack_ptr-1].page_slot].page->local.struct_ptr = struct_page;
++#ifdef __ANDROID__
++	cheat_before_method();
++#endif
+ }
+ 
+ static void vm_execute(void);
+diff --git a/project/app/build.gradle b/project/app/build.gradle
+index 50f45d5..01fbee9 100644
+--- a/project/app/build.gradle
++++ b/project/app/build.gradle
+@@ -30,6 +30,11 @@ android {
+         }
+     }
+     buildTypes {
++        debug {
++            if (buildAsApplication) {
++                applicationIdSuffix ".mod"
++            }
++        }
+         release {
+             minifyEnabled false
+             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+diff --git a/project/app/src/main/java/io/github/kichikuou/xsystem4/CheatMenu.java b/project/app/src/main/java/io/github/kichikuou/xsystem4/CheatMenu.java
+new file mode 100644
+index 0000000..772f742
+--- /dev/null
++++ b/project/app/src/main/java/io/github/kichikuou/xsystem4/CheatMenu.java
+@@ -0,0 +1,302 @@
++package io.github.kichikuou.xsystem4;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.text.InputType;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.AdapterView;
++import android.widget.ArrayAdapter;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.ListView;
++import android.widget.ScrollView;
++import android.widget.Switch;
++import android.widget.Toast;
++import android.widget.TextView;
++
++import java.nio.charset.Charset;
++import java.util.ArrayList;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/** Floating "CHEAT" button and the mod menu dialog. */
++public class CheatMenu {
++    private static native byte[] nativeRequest(String command);
++
++    private static final class Entry {
++        String path, value, label;
++        char kind;
++        boolean locked;
++
++        @Override
++        public String toString() {
++            String mark = kind == 'D' ? "▶ " : locked ? "🔒 " : "";
++            return mark + label + (kind == 'X' ? "  (tidak bisa diubah)" : "  =  " + value);
++        }
++    }
++
++    private final Activity activity;
++    private final ExecutorService worker = Executors.newSingleThreadExecutor();
++    private final ArrayList<Entry> entries = new ArrayList<>();
++    private ArrayAdapter<Entry> adapter;
++    private TextView status;
++    private String lastQuery = "list\t-";
++    private boolean oneHit;
++
++    public CheatMenu(Activity activity) {
++        this.activity = activity;
++    }
++
++    public void attach() {
++        Button button = new Button(activity);
++        button.setText("CHEAT");
++        button.setAlpha(0.6f);
++        button.setFocusable(false);
++        button.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View v) {
++                showQuick();
++            }
++        });
++        activity.addContentView(button, new FrameLayout.LayoutParams(
++                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
++                Gravity.TOP | Gravity.RIGHT));
++    }
++
++    private Button toolButton(LinearLayout row, String text, View.OnClickListener listener) {
++        Button b = new Button(activity);
++        b.setText(text);
++        b.setOnClickListener(listener);
++        row.addView(b, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
++        return b;
++    }
++
++    private void showQuick() {
++        LinearLayout root = new LinearLayout(activity);
++        root.setOrientation(LinearLayout.VERTICAL);
++        root.setPadding(32, 16, 32, 16);
++
++        final TextView info = new TextView(activity);
++        root.addView(info);
++
++        final Switch hit = new Switch(activity);
++        hit.setText("One hit kill");
++        hit.setChecked(oneHit);
++        hit.setOnCheckedChangeListener((view, checked) -> {
++            oneHit = checked;
++            quick("onehit\t" + (checked ? "1" : "0"), info);
++        });
++        root.addView(hit);
++
++        addRow(root, "gold", "Tambah duit", info);
++        addRow(root, "exp", "Tambah EXP", info);
++
++        ScrollView scroll = new ScrollView(activity);
++        scroll.addView(root);
++        new AlertDialog.Builder(activity)
++                .setTitle("Mod Menu")
++                .setView(scroll)
++                .setPositiveButton("Tutup", null)
++                .setNeutralButton("Lanjutan", (dialog, which) -> show())
++                .show();
++        quick("status", info);
++    }
++
++    private void addRow(LinearLayout root, final String op, String text, final TextView info) {
++        LinearLayout row = new LinearLayout(activity);
++        final EditText amount = input(false);
++        amount.setInputType(InputType.TYPE_CLASS_NUMBER);
++        amount.setText("1000");
++        row.addView(amount, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
++        toolButton(row, text, new View.OnClickListener() {
++            public void onClick(View v) {
++                String n = amount.getText().toString().trim();
++                if (!n.isEmpty()) quick(op + "\t" + n, info);
++            }
++        });
++        root.addView(row);
++    }
++
++    // Run a quick cheat, show its message and refresh the current values.
++    private void quick(final String command, final TextView info) {
++        worker.execute(() -> {
++            final String reply = call(command);
++            final String status = command.equals("status") ? reply : call("status");
++            activity.runOnUiThread(() -> {
++                if (!command.equals("status") && reply.length() > 1) {
++                    Toast.makeText(activity, reply.substring(1).trim(), Toast.LENGTH_SHORT).show();
++                }
++                String[] f = status.trim().split("\t");
++                if (status.startsWith("=") && f.length == 4) {
++                    info.setText("Duit: " + f[0].substring(1) + "    EXP: " + f[1] + "    Level: " + f[2]);
++                } else if (status.length() > 1) {
++                    info.setText(status.substring(1).trim());
++                }
++            });
++        });
++    }
++
++    private static String call(String command) {
++        byte[] bytes = nativeRequest(command);
++        return bytes == null ? "!Memori penuh" : new String(bytes, Charset.forName("UTF-8"));
++    }
++
++    private void show() {
++        LinearLayout root = new LinearLayout(activity);
++        root.setOrientation(LinearLayout.VERTICAL);
++        LinearLayout row = new LinearLayout(activity);
++        toolButton(row, "Semua", new View.OnClickListener() {
++            public void onClick(View v) { query("list\t-"); }
++        });
++        toolButton(row, "Cari nama", new View.OnClickListener() {
++            public void onClick(View v) { ask("Nama variabel", "name", false); }
++        });
++        toolButton(row, "Cari angka", new View.OnClickListener() {
++            public void onClick(View v) { ask("Angka saat ini", "value", true); }
++        });
++        toolButton(row, "Saring", new View.OnClickListener() {
++            public void onClick(View v) { ask("Angka yang baru", "refine", true); }
++        });
++        toolButton(row, "Kunci", new View.OnClickListener() {
++            public void onClick(View v) { query("locks"); }
++        });
++        root.addView(row);
++
++        status = new TextView(activity);
++        status.setPadding(24, 8, 24, 8);
++        root.addView(status);
++
++        ListView list = new ListView(activity);
++        adapter = new ArrayAdapter<>(activity, android.R.layout.simple_list_item_1, entries);
++        list.setAdapter(adapter);
++        list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
++            public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
++                Entry e = entries.get(position);
++                if (e.kind == 'D') query("list\t" + e.path);
++                else if (e.kind == 'V') edit(e);
++            }
++        });
++        root.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
++
++        new AlertDialog.Builder(activity)
++                .setTitle("Variabel")
++                .setView(root)
++                .setNegativeButton("Tutup", null)
++                .show();
++        query(lastQuery);
++    }
++
++    private EditText input(boolean number) {
++        EditText e = new EditText(activity);
++        e.setSingleLine(true);
++        e.setInputType(number
++                ? InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED
++                        | InputType.TYPE_NUMBER_FLAG_DECIMAL
++                : InputType.TYPE_CLASS_TEXT);
++        return e;
++    }
++
++    private void ask(String title, final String op, boolean number) {
++        final EditText field = input(number);
++        new AlertDialog.Builder(activity)
++                .setTitle(title)
++                .setView(field)
++                .setPositiveButton("OK", (dialog, which) -> {
++                    String text = field.getText().toString().trim();
++                    if (!text.isEmpty()) query(op + "\t" + text);
++                })
++                .setNegativeButton("Batal", null)
++                .show();
++    }
++
++    private void edit(final Entry entry) {
++        final EditText field = input(true);
++        field.setText(entry.value);
++        AlertDialog.Builder b = new AlertDialog.Builder(activity)
++                .setTitle(entry.label)
++                .setView(field)
++                .setPositiveButton("Ubah", (d, w) -> change("set", entry, field))
++                .setNeutralButton("Ubah + kunci", (d, w) -> change("lock", entry, field));
++        if (entry.locked) {
++            b.setNegativeButton("Lepas kunci", (d, w) -> send("unlock\t" + entry.path, true));
++        } else {
++            b.setNegativeButton("Batal", null);
++        }
++        b.show();
++    }
++
++    private void change(String op, Entry entry, EditText field) {
++        String text = field.getText().toString().trim();
++        if (!text.isEmpty()) send(op + "\t" + entry.path + "\t" + text, true);
++    }
++
++    private void query(String command) {
++        // "refine" narrows the previous hits, so it must not be replayed on refresh
++        lastQuery = command.startsWith("refine\t") ? "list\t-" : command;
++        send(command, false);
++    }
++
++    private void send(final String command, final boolean isChange) {
++        worker.execute(() -> {
++            byte[] bytes = nativeRequest(command);
++            final String reply = bytes == null ? "!Memori penuh"
++                    : new String(bytes, Charset.forName("UTF-8"));
++            activity.runOnUiThread(() -> apply(reply, isChange));
++        });
++    }
++
++    private void apply(String reply, boolean isChange) {
++        String[] lines = reply.split("\n");
++        if (isChange) {
++            status.setText(lines[0].substring(1));
++            // update the rows in place so search results stay on screen
++            for (final Entry e : entries) refresh(e);
++            return;
++        }
++        entries.clear();
++        for (String line : lines) {
++            if (line.startsWith("#") || line.startsWith("!")) {
++                status.setText(line.substring(1));
++                continue;
++            }
++            Entry e = parse(line);
++            if (e != null) entries.add(e);
++        }
++        adapter.notifyDataSetChanged();
++    }
++
++    private static Entry parse(String line) {
++        String[] f = line.split("\t", 5);
++        if (f.length < 5) return null;
++        Entry e = new Entry();
++        e.path = f[0];
++        e.kind = f[1].charAt(0);
++        e.value = f[2];
++        e.locked = f[3].equals("1");
++        e.label = f[4];
++        return e;
++    }
++
++    // Re-read one row by listing its parent.
++    private void refresh(final Entry entry) {
++        final int dot = entry.path.lastIndexOf('.');
++        final String parent = dot < 0 ? "-" : entry.path.substring(0, dot);
++        worker.execute(() -> {
++            byte[] bytes = nativeRequest("list\t" + parent);
++            if (bytes == null) return;
++            for (String line : new String(bytes, Charset.forName("UTF-8")).split("\n")) {
++                final Entry fresh = parse(line);
++                if (fresh != null && fresh.path.equals(entry.path)) {
++                    activity.runOnUiThread(() -> {
++                        entry.value = fresh.value;
++                        entry.locked = fresh.locked;
++                        adapter.notifyDataSetChanged();
++                    });
++                }
++            }
++        });
++    }
++}
+diff --git a/project/app/src/main/java/io/github/kichikuou/xsystem4/XSystem4Activity.kt b/project/app/src/main/java/io/github/kichikuou/xsystem4/XSystem4Activity.kt
+index 98a449c..1649fb9 100644
+--- a/project/app/src/main/java/io/github/kichikuou/xsystem4/XSystem4Activity.kt
++++ b/project/app/src/main/java/io/github/kichikuou/xsystem4/XSystem4Activity.kt
+@@ -22,6 +22,7 @@ class XSystem4Activity : SDLActivity() {
+         super.onCreate(savedInstanceState)
+         // Workaround for https://github.com/libsdl-org/SDL/issues/8995
+         SDLActivity.setWindowStyle(true)
++        if (!SDLActivity.mBrokenLibraries) CheatMenu(this).attach()
+     }
+ 
+     override fun getLibraries(): Array<String> {
