@@ -25,10 +25,10 @@ index 0000000..79e7bc8
 +#endif
 diff --git a/xsystem4/src/cheat.c b/xsystem4/src/cheat.c
 new file mode 100644
-index 0000000..b06ae32
+index 0000000..19eb4cd
 --- /dev/null
 +++ b/xsystem4/src/cheat.c
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,668 @@
 +/* Mod menu backend for xsystem4-android: browse, search, edit and lock game
 + * variables. GPL-2.0-or-later, same as xsystem4.
 + *
@@ -316,98 +316,245 @@ index 0000000..b06ae32
 +	nr_hits = kept;
 +}
 +
-+/* Quick cheats for Rance 01. Struct, function and member layout as used by the
-+ * GPL project TomorrowX6/AliceHub (xsystem4/src/modifier.c). */
-+enum { PLAYER_LEVEL = 0, PLAYER_EXP = 2, PLAYER_GOLD = 10, PLAYER_MEMBERS = 17 };
++/* Quick cheats for Rance 01 and Rance 02. Struct, function and member layout as
++ * used by the GPL project TomorrowX6/AliceHub (xsystem4/src/modifier.c).
++ * The game is recognised from the structs in its .ain file. */
++enum { PLAYER_LEVEL = 0, PLAYER_EXP = 2, PLAYER_HP = 3, PLAYER_MAX_HP = 4,
++	PLAYER_GOLD = 10, PLAYER_BAD_STATUS = 12, PLAYER_MEMBERS = 17 };
 +enum { BATTLE_MONSTER = 2, BATTLE_DAMAGE = 9, MONSTER_HP = 3 };
++// Rance 02: one struct per character, HP and SP are int arrays [_, now, max]
++enum { CHARA_LEVEL = 1, CHARA_EXP = 2, CHARA_ACTIVE = 4, CHARA_HP = 5, CHARA_SP = 6,
++	CHARA_MEMBERS = 15, PARTY_LAST = 6, ENEMY_HP = 6 };
++
++// Shift-JIS names used by Rance 02
++#define R02_CHARA "\x83\x4c\x83\x83\x83\x89\x83\x66\x81[\x83\x5e"
++#define R02_ENEMY "\x93\x47\x83\x66\x81[\x83\x5e"
++#define R02_DAMAGE_FN "\x93\x47\x83\x5f\x83\x81\x81[\x83\x57\x8f\x88\x97\x9d"
++
++enum game { GAME_OTHER, GAME_RANCE01, GAME_RANCE02 };
 +
 +static bool one_hit;
 +
-+static struct page *struct_at(int slot, const char *name, int min_vars)
++static enum game detect_game(void)
++{
++	if (ain_get_global(ain, "g_player") >= 0 && ain_get_struct(ain, "Player") >= 0)
++		return GAME_RANCE01;
++	if (ain_get_global(ain, "CD") >= 0 && ain_get_global(ain, "GOLD") >= 0
++			&& ain_get_struct(ain, R02_CHARA) >= 0)
++		return GAME_RANCE02;
++	return GAME_OTHER;
++}
++
++static struct page *page_at(int slot, enum page_type type, int min_vars)
 +{
 +	if (slot <= 0 || !page_index_valid(slot))
 +		return NULL;
 +	struct page *p = heap[slot].page;
-+	if (!p || p->type != STRUCT_PAGE || p->nr_vars < min_vars
-+			|| strcmp(ain->structures[p->index].name, name))
-+		return NULL;
-+	return p;
++	return p && p->type == type && p->nr_vars >= min_vars ? p : NULL;
 +}
 +
-+// The player, only while a game is being played.
-+static struct page *get_player(int *slot)
++static struct page *struct_at(int slot, const char *name, int min_vars)
++{
++	struct page *p = page_at(slot, STRUCT_PAGE, min_vars);
++	return p && !strcmp(ain->structures[p->index].name, name) ? p : NULL;
++}
++
++// Rance 01 player, only while a game is being played.
++static struct page *get_player(void)
 +{
 +	int run = ain_get_function(ain, "GameFlowManager@run");
 +	int global = ain_get_global(ain, "g_player");
 +	if (run < 0 || global < 0)
 +		return NULL;
 +	for (int i = 0; i < call_stack_ptr; i++) {
-+		if (call_stack[i].fno == run) {
-+			*slot = heap[0].page->values[global].i;
-+			return struct_at(*slot, "Player", PLAYER_MEMBERS);
-+		}
++		if (call_stack[i].fno == run)
++			return struct_at(heap[0].page->values[global].i, "Player", PLAYER_MEMBERS);
 +	}
 +	return NULL;
 +}
 +
-+// Add to a player stat. The value is written directly: running game code from
-+// the event loop would disturb the VM stack of the call in progress.
-+static void add_stat(int member, const char *amount)
++// Active Rance 02 characters. Returns 0 until a game is being played.
++static int get_party(struct page **party)
 +{
-+	int slot;
-+	struct page *p = get_player(&slot);
-+	union vm_value add;
-+	if (!p) {
-+		emit("!Start or load a game first\n");
-+		return;
++	int global = ain_get_global(ain, "CD");
++	if (global < 0)
++		return 0;
++	struct page *list = page_at(heap[0].page->values[global].i, ARRAY_PAGE, 2);
++	if (!list)
++		return 0;
++	int n = 0;
++	for (int i = 1; i <= PARTY_LAST && i < list->nr_vars; i++) {
++		struct page *c = struct_at(list->values[i].i, R02_CHARA, CHARA_MEMBERS);
++		if (c && c->values[CHARA_ACTIVE].i)
++			party[n++] = c;
 +	}
++	return n;
++}
++
++static int32_t add_capped(int32_t value, int32_t add)
++{
++	int64_t sum = (int64_t)value + add;
++	return sum > INT32_MAX ? INT32_MAX : (int32_t)sum;
++}
++
++/* All cheats write game data directly: running game code from the event loop
++ * would disturb the VM stack of the call in progress. */
++static void add_stat(bool gold, const char *amount)
++{
++	union vm_value add;
 +	if (!parse_value(amount, AIN_INT, &add) || add.i <= 0) {
 +		emit("!Enter a number above 0\n");
 +		return;
 +	}
-+	int64_t sum = (int64_t)p->values[member].i + add.i;
-+	p->values[member].i = sum > INT32_MAX ? INT32_MAX : (int32_t)sum;
-+	emit("#Added\n");
++	struct page *party[PARTY_LAST];
++	struct page *p;
++	int n;
++	switch (detect_game()) {
++	case GAME_RANCE01:
++		if ((p = get_player())) {
++			int m = gold ? PLAYER_GOLD : PLAYER_EXP;
++			p->values[m].i = add_capped(p->values[m].i, add.i);
++			emit("#Added\n");
++			return;
++		}
++		break;
++	case GAME_RANCE02:
++		if ((n = get_party(party))) {
++			if (gold) {
++				int g = ain_get_global(ain, "GOLD");
++				heap[0].page->values[g].i = add_capped(heap[0].page->values[g].i, add.i);
++				emit("#Added\n");
++			} else {
++				for (int i = 0; i < n; i++)
++					party[i]->values[CHARA_EXP].i = add_capped(party[i]->values[CHARA_EXP].i, add.i);
++				emit("#EXP added to %d characters\n", n);
++			}
++			return;
++		}
++		break;
++	default:
++		emit("!This game is not supported\n");
++		return;
++	}
++	emit("!Start or load a game first\n");
 +}
 +
-+// Status line: =gold <tab> exp <tab> level <tab> one hit
++// Empty the Rance 01 bad status list.
++static bool clear_bad_status(struct page *player)
++{
++	int slot = player->values[PLAYER_BAD_STATUS].i;
++	struct page *list = page_at(slot, ARRAY_PAGE, 1);
++	if (!list)
++		return true;
++	// a destructor would run game code, so leave such a list alone
++	if (list->a_type != AIN_ARRAY_STRUCT || list->array.rank != 1
++			|| ain->structures[list->array.struct_type].destructor > 0)
++		return false;
++	while (heap[slot].page)
++		heap[slot].page = array_popback(heap[slot].page);
++	return true;
++}
++
++static bool refill(int slot)
++{
++	struct page *stat = page_at(slot, ARRAY_PAGE, 3);
++	if (!stat || stat->values[2].i <= 0)
++		return false;
++	stat->values[1].i = stat->values[2].i;
++	return true;
++}
++
++static void recover(void)
++{
++	struct page *party[PARTY_LAST];
++	struct page *p;
++	int n;
++	switch (detect_game()) {
++	case GAME_RANCE01:
++		if (!(p = get_player()))
++			break;
++		if (p->values[PLAYER_MAX_HP].i > 0)
++			p->values[PLAYER_HP].i = p->values[PLAYER_MAX_HP].i;
++		emit(clear_bad_status(p) ? "#HP restored, debuffs removed\n"
++				: "#HP restored, debuffs could not be removed\n");
++		return;
++	case GAME_RANCE02:
++		if (!(n = get_party(party)))
++			break;
++		for (int i = 0; i < n; i++) {
++			refill(party[i]->values[CHARA_HP].i);
++			refill(party[i]->values[CHARA_SP].i);
++		}
++		emit("#HP and SP restored for %d characters\n", n);
++		return;
++	default:
++		emit("!This game is not supported\n");
++		return;
++	}
++	emit("!Start or load a game first\n");
++}
++
++// Status line: =game <tab> gold <tab> exp <tab> level <tab> one hit
 +static void emit_status(void)
 +{
-+	int slot;
-+	struct page *p = get_player(&slot);
-+	if (p)
-+		emit("=%d\t%d\t%d\t%d\n", p->values[PLAYER_GOLD].i, p->values[PLAYER_EXP].i,
++	enum game game = detect_game();
++	struct page *party[PARTY_LAST];
++	struct page *p;
++	if (game == GAME_RANCE01 && (p = get_player())) {
++		emit("=1\t%d\t%d\t%d\t%d\n", p->values[PLAYER_GOLD].i, p->values[PLAYER_EXP].i,
 +				p->values[PLAYER_LEVEL].i, one_hit);
-+	else
-+		emit("=-\t-\t-\t%d\n", one_hit);
++	} else if (game == GAME_RANCE02 && get_party(party)) {
++		int g = ain_get_global(ain, "GOLD");
++		emit("=2\t%d\t%d\t%d\t%d\n", heap[0].page->values[g].i,
++				party[0]->values[CHARA_EXP].i, party[0]->values[CHARA_LEVEL].i, one_hit);
++	} else {
++		emit("=%d\t-\t-\t-\t%d\n", game, one_hit);
++	}
 +}
 +
-+// Called on entry to every method. When the battle is about to subtract HP,
-+// raise the damage dealt to the monster above what it has left.
++static void one_hit_rance01(struct function_call *f)
++{
++	struct page *battle = struct_at(f->struct_page, "SceneBattle", BATTLE_DAMAGE + 1);
++	if (!battle)
++		return;
++	struct page *list = page_at(battle->values[BATTLE_DAMAGE].i, ARRAY_PAGE, 1);
++	if (!list)
++		return;
++	struct page *damage = struct_at(list->values[0].i, "DamageInfomation", 1);
++	struct page *monster = struct_at(battle->values[BATTLE_MONSTER].i, "Monster", MONSTER_HP + 1);
++	if (!damage || !monster || monster->values[MONSTER_HP].i <= 0)
++		return;
++	int32_t kill = add_capped(monster->values[MONSTER_HP].i, 9999);
++	if (damage->values[0].i < kill)
++		damage->values[0].i = kill;
++}
++
++// local 0 is the damage, local 3 the enemy taking it
++static void one_hit_rance02(struct function_call *f)
++{
++	struct page *local = page_at(f->page_slot, LOCAL_PAGE, 4);
++	if (!local)
++		return;
++	struct page *enemy = struct_at(local->values[3].i, R02_ENEMY, ENEMY_HP + 1);
++	if (enemy && local->values[0].i < enemy->values[ENEMY_HP].i)
++		local->values[0].i = enemy->values[ENEMY_HP].i;
++}
++
++// Called once a function or method has its call frame set up.
 +void cheat_before_method(void)
 +{
 +	if (!one_hit || call_stack_ptr <= 0)
 +		return;
 +	struct function_call *f = &call_stack[call_stack_ptr - 1];
-+	if (strcmp(ain->functions[f->fno].name, "SceneBattle@decHp"))
-+		return;
-+	struct page *battle = struct_at(f->struct_page, "SceneBattle", BATTLE_DAMAGE + 1);
-+	if (!battle)
-+		return;
-+	int list = battle->values[BATTLE_DAMAGE].i;
-+	if (list <= 0 || !page_index_valid(list) || !heap[list].page || heap[list].page->nr_vars < 1)
-+		return;
-+	struct page *damage = struct_at(heap[list].page->values[0].i, "DamageInfomation", 1);
-+	struct page *monster = struct_at(battle->values[BATTLE_MONSTER].i, "Monster", MONSTER_HP + 1);
-+	if (!damage || !monster || monster->values[MONSTER_HP].i <= 0)
-+		return;
-+	int32_t kill = monster->values[MONSTER_HP].i + 9999;
-+	if (damage->values[0].i < kill)
-+		damage->values[0].i = kill;
++	const char *name = ain->functions[f->fno].name;
++	if (!strcmp(name, "SceneBattle@decHp"))
++		one_hit_rance01(f);
++	else if (!strcmp(name, R02_DAMAGE_FN))
++		one_hit_rance02(f);
 +}
 +
 +// Commands (fields separated by tabs):
-+//   status, gold <n>, exp <n>, onehit <0|1>,
++//   status, heal, gold <n>, exp <n>, onehit <0|1>,
 +//   list <path|->, name <text>, value <n>, refine <n>, locks,
 +//   set <path> <n>, lock <path> <n>, unlock <path>
 +static void execute(char *cmd)
@@ -425,10 +572,12 @@ index 0000000..b06ae32
 +	struct path p;
 +	if (!strcmp(op, "status")) {
 +		emit_status();
++	} else if (!strcmp(op, "heal")) {
++		recover();
 +	} else if (a && !strcmp(op, "gold")) {
-+		add_stat(PLAYER_GOLD, a);
++		add_stat(true, a);
 +	} else if (a && !strcmp(op, "exp")) {
-+		add_stat(PLAYER_EXP, a);
++		add_stat(false, a);
 +	} else if (a && !strcmp(op, "onehit")) {
 +		one_hit = a[0] == '1';
 +		emit(one_hit ? "#One hit ON\n" : "#One hit OFF\n");
@@ -573,7 +722,7 @@ index 86bcf73..4d4f331 100644
  	SDL_Event e;
  	while (SDL_PollEvent(&e)) {
 diff --git a/xsystem4/src/vm.c b/xsystem4/src/vm.c
-index b324c42..a8deed3 100644
+index b324c42..8c3171e 100644
 --- a/xsystem4/src/vm.c
 +++ b/xsystem4/src/vm.c
 @@ -38,6 +38,9 @@
@@ -586,7 +735,17 @@ index b324c42..a8deed3 100644
  #include "xsystem4.h"
  
  static inline int32_t lint_clamp(int64_t n)
-@@ -421,6 +424,9 @@ static void method_call(int fno, int return_address)
+@@ -413,6 +416,9 @@ static void function_call(int fno, int return_address)
+ 			break;
+ 		}
+ 	}
++#ifdef __ANDROID__
++	cheat_before_method();
++#endif
+ }
+ 
+ static void method_call(int fno, int return_address)
+@@ -421,6 +427,9 @@ static void method_call(int fno, int return_address)
  	int struct_page = stack_pop().i;
  	set_struct_page(struct_page);
  	heap[call_stack[call_stack_ptr-1].page_slot].page->local.struct_ptr = struct_page;
@@ -614,10 +773,10 @@ index 50f45d5..01fbee9 100644
              proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
 diff --git a/project/app/src/main/java/io/github/kichikuou/xsystem4/CheatMenu.java b/project/app/src/main/java/io/github/kichikuou/xsystem4/CheatMenu.java
 new file mode 100644
-index 0000000..9e3c49a
+index 0000000..bdfa1bd
 --- /dev/null
 +++ b/project/app/src/main/java/io/github/kichikuou/xsystem4/CheatMenu.java
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,318 @@
 +package io.github.kichikuou.xsystem4;
 +
 +import android.app.Activity;
@@ -718,6 +877,13 @@ index 0000000..9e3c49a
 +        });
 +        root.addView(hit);
 +
++        Button heal = new Button(ui);
++        heal.setText("Full Recovery (HP + debuffs)");
++        heal.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View v) { quick("heal", info); }
++        });
++        root.addView(heal);
++
 +        addRow(root, "gold", "Add Gold", info);
 +        addRow(root, "exp", "Add EXP", info);
 +
@@ -757,8 +923,10 @@ index 0000000..9e3c49a
 +                    Toast.makeText(activity, reply.substring(1).trim(), Toast.LENGTH_SHORT).show();
 +                }
 +                String[] f = status.trim().split("\t");
-+                if (status.startsWith("=") && f.length == 4) {
-+                    info.setText("Gold: " + f[0].substring(1) + "    EXP: " + f[1] + "    Level: " + f[2]);
++                if (status.startsWith("=") && f.length == 5) {
++                    String game = f[0].equals("=1") ? "Rance 01" : f[0].equals("=2") ? "Rance 02" : "Unsupported game";
++                    info.setText(f[1].equals("-") ? game + " - start or load a game first"
++                            : game + "\nGold: " + f[1] + "    EXP: " + f[2] + "    Level: " + f[3]);
 +                } else if (status.length() > 1) {
 +                    info.setText(status.substring(1).trim());
 +                }
